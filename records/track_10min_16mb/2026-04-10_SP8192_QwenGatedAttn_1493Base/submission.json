@@ -1,0 +1,43 @@
+{
+  "author": "bigbag",
+  "github_id": "bigbag",
+  "name": "SP8192 + Qwen-Style Gated Attention on #1493 Base",
+  "date": "2026-04-10",
+  "track": "10min_16mb",
+  "status": "unscored_experiment",
+  "base_pr": 1493,
+  "base_record": "2026-04-09_SP8192_3LayerRecur_ParResid_QK525_LegalTTT",
+  "base_val_bpb": 1.08100,
+  "val_bpb": null,
+  "val_bpb_std": null,
+  "seeds": [],
+  "seed_results": {},
+  "hardware": "8xH100 80GB SXM",
+  "pytorch_version": "2.9.1+cu128",
+  "technique_summary": "SP8192 + 3-Layer Depth Recurrence (L3-5) + Parallel Residuals (L7+) + QK-Gain 5.25 + Qwen-style post-SDPA gated attention (L7+) + EMA 0.9965 + WD 0.095 + Score-First TTT (SGD 3ep) + GPTQ SDClip + Brotli",
+  "experiment_delta": {
+    "gated_attn_enabled_default": true,
+    "gated_attn_start_default": 7,
+    "gate_form": "gate = 2 * sigmoid(q.mean(-1) * gate_w + gate_b)",
+    "gate_initialization": "gate_w=0, gate_b=0, initial multiplier=1.0"
+  },
+  "compliance": {
+    "train_under_600s": null,
+    "artifact_under_16mb": null,
+    "eval_under_600s": null,
+    "no_slot": true,
+    "no_pre_quant_ttt": true,
+    "no_etlb": true,
+    "no_ngram_cache": true,
+    "score_first_ttt": true,
+    "three_seeds": false
+  },
+  "attribution": {
+    "sp8192_gptq_sdclip": "@clarkkev (PR #1394)",
+    "depth_recurrence": "@dexhunter (PR #1331, #1437)",
+    "parallel_residuals": "@Robby955 (PR #1412), @msisovic (PR #1204)",
+    "legal_ttt_framework": "@abaybektursun (PR #549), @dexhunter (PR #1413)",
+    "hyperparameter_tuning": "@X-Abhishek-X (PR #1445)",
+    "gated_attention_idea": "Qwen-style post-attention gating experiment"
+  }
+}
