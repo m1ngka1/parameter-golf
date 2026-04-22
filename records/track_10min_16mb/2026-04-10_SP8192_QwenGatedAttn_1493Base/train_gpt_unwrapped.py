@@ -381,12 +381,19 @@ class CausalSelfAttention(nn.Module):
         self.q_gain = nn.Parameter(
             torch.full((num_heads,), qk_gain_init, dtype=torch.float32)
         )
-        self.gate_w = nn.Parameter(torch.zeros(num_heads, dtype=torch.float32))
-        self.gate_b = nn.Parameter(torch.zeros(num_heads, dtype=torch.float32))
+        self.gate_w = None
+        self.gate_b = None
         self.use_gated_attn = False
         self.rope_dims = 0
         self.rotary = Rotary(self.head_dim, base=rope_base, train_seq_len=train_seq_len)
         self.use_xsa = False
+
+    def enable_gated_attn(self):
+        if self.gate_w is None:
+            self.gate_w = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
+        if self.gate_b is None:
+            self.gate_b = nn.Parameter(torch.zeros(self.num_heads, dtype=torch.float32))
+        self.use_gated_attn = True
 
     def _xsa_efficient(self, y, v):
         B, T, H, D = y.shape
@@ -541,7 +548,7 @@ class GPT(nn.Module):
                 self.blocks[i].parallel = True
         if h.gated_attn_enabled:
             for i in range(max(0, h.gated_attn_start), h.num_layers):
-                self.blocks[i].attn.use_gated_attn = True
+                self.blocks[i].attn.enable_gated_attn()
         self.looping_active = False
         if h.num_loops > 0:
             loop_seg = list(range(h.loop_start, h.loop_end + 1))
@@ -1355,7 +1362,16 @@ def train_model(h, device, val_data):
     restore_fp32_params(base_model)
     compiled_model = torch.compile(base_model, dynamic=False, fullgraph=True)
     if h.distributed:
-        model = DDP(compiled_model, device_ids=[h.local_rank], broadcast_buffers=False)
+        # Some parameters are intentionally dormant for part of training:
+        # ungated layers never use gate_w/gate_b, and extra skip tensors only
+        # become active after the layer-loop schedule turns on. DDP must track
+        # unused parameters across iterations for this model topology.
+        model = DDP(
+            compiled_model,
+            device_ids=[h.local_rank],
+            broadcast_buffers=False,
+            find_unused_parameters=True,
+        )
     else:
         model = compiled_model
     log(f"model_params:{sum(p.numel() for p in base_model.parameters())}")
