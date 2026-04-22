@@ -88,6 +88,7 @@ class Hyperparameters:
     ttt_epochs = int(os.environ.get("TTT_EPOCHS", 3))
     ttt_momentum = float(os.environ.get("TTT_MOMENTUM", 0.9))
     ttt_chunk_tokens = int(os.environ.get("TTT_CHUNK_TOKENS", 32768))
+    tuning_only = bool(int(os.environ.get("TUNING_ONLY", "0")))
     gptq_calibration_batches = int(os.environ.get("GPTQ_CALIBRATION_BATCHES", 64))
     gptq_reserve_seconds = float(os.environ.get("GPTQ_RESERVE_SECONDS", 12.0))
     matrix_bits = int(os.environ.get("MATRIX_BITS", 6))
@@ -1539,6 +1540,8 @@ def train_and_eval(h, device):
     timed_eval(
         "pre-quantization post-ema", eval_val, h, device, val_data, compiled_model
     )
+    if h.tuning_only:
+        return
     serialize(h, base_model, Path(__file__).read_text(encoding="utf-8"))
     if h.distributed:
         dist.barrier()
