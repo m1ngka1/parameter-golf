@@ -2,7 +2,6 @@ import collections
 import copy
 import glob
 import io
-import lzma
 import math
 import os
 import random
@@ -19,7 +18,7 @@ import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from flash_attn_interface import flash_attn_func as flash_attn_3_func
-from torch import Tensor, nn
+from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 
@@ -51,7 +50,6 @@ class Hyperparameters:
     logit_softcap = float(os.environ.get("LOGIT_SOFTCAP", 3e1))
     rope_base = float(os.environ.get("ROPE_BASE", 1e4))
     rope_dims = int(os.environ.get("ROPE_DIMS", 16))
-    rope_train_seq_len = int(os.environ.get("ROPE_TRAIN_SEQ_LEN", 2048))
     ln_scale = bool(int(os.environ.get("LN_SCALE", "1")))
     qk_gain_init = float(os.environ.get("QK_GAIN_INIT", 5.0))
     gated_attn_enabled = bool(int(os.environ.get("GATED_ATTN_ENABLED", "1")))
@@ -90,11 +88,6 @@ class Hyperparameters:
     ttt_epochs = int(os.environ.get("TTT_EPOCHS", 3))
     ttt_momentum = float(os.environ.get("TTT_MOMENTUM", 0.9))
     ttt_chunk_tokens = int(os.environ.get("TTT_CHUNK_TOKENS", 32768))
-    etlb_enabled = bool(int(os.environ.get("ETLB_ENABLED", "0")))
-    etlb_lr = float(os.environ.get("ETLB_LR", 0.05))
-    etlb_steps = int(os.environ.get("ETLB_STEPS", 5))
-    etlb_clip = float(os.environ.get("ETLB_CLIP", 3.0))
-    compressor = os.environ.get("COMPRESSOR", "brotli")
     gptq_calibration_batches = int(os.environ.get("GPTQ_CALIBRATION_BATCHES", 64))
     gptq_reserve_seconds = float(os.environ.get("GPTQ_RESERVE_SECONDS", 12.0))
     matrix_bits = int(os.environ.get("MATRIX_BITS", 6))
@@ -153,9 +146,9 @@ class ValidationData:
 
 def build_sentencepiece_luts(sp, vocab_size, device):
     sp_vocab_size = int(sp.vocab_size())
-    assert sp.piece_to_id("▁") != sp.unk_id(), (
-        "Tokenizer must have '▁' (space) as its own token for correct BPB byte counting"
-    )
+    assert (
+        sp.piece_to_id("▁") != sp.unk_id()
+    ), "Tokenizer must have '▁' (space) as its own token for correct BPB byte counting"
     table_size = max(sp_vocab_size, vocab_size)
     base_bytes_np = np.zeros((table_size,), dtype=np.int16)
     has_leading_space_np = np.zeros((table_size,), dtype=np.bool_)
@@ -1032,26 +1025,17 @@ def _byte_unshuffle(data):
     return out.tobytes()
 
 
-def _compress(data, compressor):
+def _compress(data):
     data = _byte_shuffle(data)
-    if compressor == "lzma":
-        return lzma.compress(data, preset=6)
-    elif compressor == "brotli":
-        import brotli
+    import brotli
 
-        return brotli.compress(data, quality=11)
-    raise ValueError(f"Unknown compressor: {compressor!r}")
+    return brotli.compress(data, quality=11)
 
 
-def _decompress(data, compressor):
-    if compressor == "lzma":
-        raw = lzma.decompress(data)
-    elif compressor == "brotli":
-        import brotli
+def _decompress(data):
+    import brotli
 
-        raw = brotli.decompress(data)
-    else:
-        raise ValueError(f"Unknown compressor: {compressor!r}")
+    raw = brotli.decompress(data)
     raw = _byte_unshuffle(raw)
     return raw
 
@@ -1080,14 +1064,14 @@ def serialize(h, base_model, code):
     quant_buf = io.BytesIO()
     torch.save({"w": quant_result, "m": quant_meta}, quant_buf)
     quant_raw = quant_buf.getvalue()
-    quant_blob = _compress(quant_raw, h.compressor)
+    quant_blob = _compress(quant_raw)
     quant_file_bytes = len(quant_blob)
     bytes_total = quant_file_bytes + code_bytes
     if h.is_main_process:
         with open(h.quantized_model_path, "wb") as f:
             f.write(quant_blob)
-        log(f"Serialized model quantized+{h.compressor}: {quant_file_bytes} bytes")
-        log(f"Total submission size quantized+{h.compressor}: {bytes_total} bytes")
+        log(f"Serialized model quantized+brotli: {quant_file_bytes} bytes")
+        log(f"Total submission size quantized+brotli: {bytes_total} bytes")
     return bytes_total, quant_file_bytes
 
 
@@ -1098,7 +1082,7 @@ def deserialize(h, device):
     with open(h.quantized_model_path, "rb") as f:
         quant_blob_disk = f.read()
     quant_state = torch.load(
-        io.BytesIO(_decompress(quant_blob_disk, h.compressor)), map_location="cpu"
+        io.BytesIO(_decompress(quant_blob_disk)), map_location="cpu"
     )
     deq_state = dequantize_mixed(quant_state["w"], quant_state["m"], sd_cpu)
     eval_model.load_state_dict(deq_state, strict=True)
@@ -1362,16 +1346,7 @@ def train_model(h, device, val_data):
     restore_fp32_params(base_model)
     compiled_model = torch.compile(base_model, dynamic=False, fullgraph=True)
     if h.distributed:
-        # Some parameters are intentionally dormant for part of training:
-        # ungated layers never use gate_w/gate_b, and extra skip tensors only
-        # become active after the layer-loop schedule turns on. DDP must track
-        # unused parameters across iterations for this model topology.
-        model = DDP(
-            compiled_model,
-            device_ids=[h.local_rank],
-            broadcast_buffers=False,
-            find_unused_parameters=True,
-        )
+        model = DDP(compiled_model, device_ids=[h.local_rank], broadcast_buffers=False)
     else:
         model = compiled_model
     log(f"model_params:{sum(p.numel() for p in base_model.parameters())}")
@@ -1590,19 +1565,6 @@ def train_and_eval(h, device):
             ttt_model.looping_active = True
         timed_eval("quantized_ttt", eval_val_ttt, h, device, val_data, ttt_model)
         del ttt_model
-    if h.etlb_enabled and h.sliding_window_enabled:
-        if "eval_model" not in dir():
-            eval_model = deserialize(h, device)
-            if h.num_loops > 0:
-                eval_model.looping_active = True
-        timed_eval(
-            "quantized_sliding_etlb",
-            eval_val_sliding_etlb,
-            h,
-            device,
-            val_data,
-            eval_model,
-        )
 
 
 def main():
